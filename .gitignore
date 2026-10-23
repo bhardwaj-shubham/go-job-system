@@ -1,0 +1,7 @@
+# Build Output
+/go-job-system
+
+# Local environment files
+.env
+.env.*
+!.env.example
