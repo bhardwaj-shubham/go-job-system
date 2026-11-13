@@ -1,9 +1,9 @@
 package main
 
-import "fmt"
 import (
 	"context"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 )
@@ -104,12 +104,29 @@ submitJobLoop:
 }
 
 func main() {
-	job := Job{
-		ID:      "job-1",
-		Payload: "process application",
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// go func() {
+	// 	time.Sleep(75 * time.Millisecond)
+	// 	cancel()
+	// }()
+	//
+	// runWorkerPool(ctx, 2, 1, 6)
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		log.Fatal(err)
 	}
+	defer pool.Close()
 
-	result := processJob(job)
-	fmt.Printf("Job %s - %s\n", result.JobID, result.Output)
+	fmt.Println("Successfully connected to PostgreSQL")
 
+	var databaseName string
+
+	err = pool.QueryRow(ctx, "SELECT current_database()").Scan(&databaseName)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("Connected database: %s\n", databaseName)
 }
