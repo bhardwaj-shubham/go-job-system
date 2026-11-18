@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestCreateJobPersistsPendingJob(t *testing.T) {
@@ -932,4 +935,421 @@ func TestRenewLeaseRejectsExpiredLease(t *testing.T) {
 	if !leaseExpired {
 		t.Error("expected lease to remain expired after rejected renewal")
 	}
+}
+
+func TestClaimNextJobWorkersRunsIndependently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo := NewPostgresJobRepository(pool)
+
+	job1 := Job{
+		ID:      fmt.Sprintf("new-job-1-%d", time.Now().UnixNano()),
+		Payload: "new job 1",
+	}
+
+	if err := repo.CreateJob(ctx, job1); err != nil {
+		t.Fatalf("create job-1: %v", err)
+	}
+
+	job2 := Job{
+		ID:      fmt.Sprintf("new-job-2-%d", time.Now().UnixNano()),
+		Payload: "new job 2",
+	}
+
+	if err := repo.CreateJob(ctx, job2); err != nil {
+		t.Fatalf("create job-2: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_, err := pool.Exec(
+			context.Background(),
+			"DELETE FROM jobs WHERE id = ANY($1)",
+			[]string{job1.ID, job2.ID},
+		)
+		if err != nil {
+			t.Errorf("cleanup test job: %v", err)
+		}
+	})
+
+	// worker-A
+	workerA, success, err := repo.ClaimNextJob(
+		ctx, "worker-A", 30*time.Second,
+	)
+	if err != nil {
+		t.Fatalf("worker A claim next job: %v", err)
+	}
+	if !success {
+		t.Fatal("worker A failed to claim next job")
+	}
+
+	if workerA.Job.ID != job1.ID {
+		t.Fatalf("expected worker %s for worker A, got %s", job1.ID, workerA.Job.ID)
+	}
+	if workerA.Job.Payload != job1.Payload {
+		t.Fatalf("expected payload %s for worker A, got %s", job1.Payload, workerA.Job.Payload)
+	}
+	if workerA.Owner != "worker-A" {
+		t.Fatalf("expected owner %s for worker A, got %s", "worker-A", workerA.Owner)
+	}
+	if workerA.Status != JobProcessing {
+		t.Fatalf("expected job status %s for worker A, got %s", string(JobProcessing), workerA.Status)
+	}
+	if workerA.FencingToken != 1 {
+		t.Fatalf("expected fencing token %d for worker A, got %d", 1, workerA.FencingToken)
+	}
+	if workerA.LeaseExpiresAt.IsZero() {
+		t.Fatal("expected lease expiration timestamp, got zero value")
+	}
+	if !workerA.LeaseExpiresAt.After(time.Now()) {
+		t.Fatalf("expected lease to be in the future, got %v", workerA.LeaseExpiresAt)
+	}
+
+	// worker-B
+	workerB, success, err := repo.ClaimNextJob(
+		ctx, "worker-B", 30*time.Second,
+	)
+	if err != nil {
+		t.Fatalf("worker B claim next job: %v", err)
+	}
+	if !success {
+		t.Fatal("worker B failed to claim next job")
+	}
+
+	if workerB.Job.ID != job2.ID {
+		t.Fatalf("expected worker %s for worker B, got %s", job2.ID, workerB.Job.ID)
+	}
+	if workerB.Job.Payload != job2.Payload {
+		t.Fatalf("expected payload %s for worker B, got %s", job2.Payload, workerB.Job.Payload)
+	}
+	if workerB.Owner != "worker-B" {
+		t.Fatalf("expected owner %s for worker B, got %s", "worker-B", workerB.Owner)
+	}
+	if workerB.Status != JobProcessing {
+		t.Fatalf("expected job status %s for worker B, got %s", string(JobProcessing), workerB.Status)
+	}
+	if workerB.FencingToken != 1 {
+		t.Fatalf("expected fencing token %d for worker B, got %d", 1, workerB.FencingToken)
+	}
+	if workerB.LeaseExpiresAt.IsZero() {
+		t.Fatal("expected lease expiration timestamp, got zero value")
+	}
+	if !workerB.LeaseExpiresAt.After(time.Now()) {
+		t.Fatalf("expected lease to be in the future, got %v", workerB.LeaseExpiresAt)
+	}
+}
+
+func TestClaimNextJobWorkersRunsConcurrently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo := NewPostgresJobRepository(pool)
+
+	job1 := Job{
+		ID:      fmt.Sprintf("concurrent-job-1-%d", time.Now().UnixNano()),
+		Payload: "job 1",
+	}
+	job2 := Job{
+		ID:      fmt.Sprintf("concurrent-job-2-%d", time.Now().UnixNano()),
+		Payload: "job 2",
+	}
+
+	for _, job := range []Job{job1, job2} {
+		if err := repo.CreateJob(ctx, job); err != nil {
+			t.Fatalf("create job %s: %v", job.ID, err)
+		}
+	}
+
+	t.Cleanup(func() {
+		_, err := pool.Exec(
+			context.Background(),
+			"DELETE FROM jobs WHERE id = ANY($1)",
+			[]string{job1.ID, job2.ID},
+		)
+		if err != nil {
+			t.Errorf("cleanup test jobs: %v", err)
+		}
+	})
+
+	type ClaimResult struct {
+		WorkerID string
+		Claimed  ClaimedJob
+		Success  bool
+		Err      error
+	}
+
+	const workerCount = 2
+
+	start := make(chan struct{})
+	results := make(chan ClaimResult, workerCount)
+
+	var wg sync.WaitGroup
+
+	for i := 1; i <= workerCount; i++ {
+		workerID := fmt.Sprintf("worker-%d", i)
+
+		wg.Go(func() {
+
+			<-start
+
+			claimed, success, err := repo.ClaimNextJob(
+				ctx,
+				workerID,
+				30*time.Second,
+			)
+
+			results <- ClaimResult{
+				WorkerID: workerID,
+				Claimed:  claimed,
+				Success:  success,
+				Err:      err,
+			}
+		})
+	}
+
+	// Release both workers.
+	close(start)
+
+	wg.Wait()
+	close(results)
+
+	claimedIDs := make(map[string]bool)
+
+	for result := range results {
+		if result.Err != nil {
+			t.Fatalf(
+				"worker %s failed: %v",
+				result.WorkerID,
+				result.Err,
+			)
+		}
+
+		if !result.Success {
+			t.Fatalf(
+				"worker %s did not claim a job",
+				result.WorkerID,
+			)
+		}
+
+		claimed := result.Claimed
+
+		// Each worker must own its claimed job.
+		if claimed.Owner != result.WorkerID {
+			t.Errorf(
+				"expected owner %s, got %s",
+				result.WorkerID,
+				claimed.Owner,
+			)
+		}
+
+		// Each job must be in PROCESSING state.
+		if claimed.Status != JobProcessing {
+			t.Errorf(
+				"expected status %s, got %s",
+				JobProcessing,
+				claimed.Status,
+			)
+		}
+
+		// Each job is claimed for the first time.
+		if claimed.FencingToken != 1 {
+			t.Errorf(
+				"expected fencing token 1, got %d",
+				claimed.FencingToken,
+			)
+		}
+
+		// Lease must be valid.
+		if claimed.LeaseExpiresAt.IsZero() ||
+			!claimed.LeaseExpiresAt.After(time.Now()) {
+			t.Errorf(
+				"expected future lease expiration, got %v",
+				claimed.LeaseExpiresAt,
+			)
+		}
+
+		// No two workers should claim the same job.
+		if claimedIDs[claimed.Job.ID] {
+			t.Errorf(
+				"job %s was claimed more than once",
+				claimed.Job.ID,
+			)
+		}
+
+		claimedIDs[claimed.Job.ID] = true
+	}
+
+	// Both jobs must have been claimed.
+	if len(claimedIDs) != workerCount {
+		t.Fatalf(
+			"expected %d distinct claimed jobs, got %d",
+			workerCount,
+			len(claimedIDs),
+		)
+	}
+
+	if !claimedIDs[job1.ID] || !claimedIDs[job2.ID] {
+		t.Fatalf(
+			"expected both test jobs to be claimed, got %v",
+			claimedIDs,
+		)
+	}
+}
+
+func TestClaimNextJobSkipsLockedRows(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo := NewPostgresJobRepository(pool)
+
+	job1 := Job{
+		ID:      fmt.Sprintf("concurrent-transaction-job-1-%d", time.Now().UnixNano()),
+		Payload: "job 1",
+	}
+	job2 := Job{
+		ID:      fmt.Sprintf("concurrent-transaction-job-2-%d", time.Now().UnixNano()),
+		Payload: "job 2",
+	}
+
+	for _, job := range []Job{job1, job2} {
+		if err := repo.CreateJob(ctx, job); err != nil {
+			t.Fatalf("create job %s: %v", job.ID, err)
+		}
+	}
+
+	t.Cleanup(func() {
+		_, err := pool.Exec(
+			context.Background(),
+			"DELETE FROM jobs WHERE id = ANY($1)",
+			[]string{job1.ID, job2.ID},
+		)
+		if err != nil {
+			t.Errorf("cleanup test jobs: %v", err)
+		}
+	})
+
+	// Transaction A: deliberately lock eligible jobs except job2.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin transaction: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := tx.Rollback(context.Background()); err != nil &&
+			!errors.Is(err, pgx.ErrTxClosed) {
+			t.Errorf("rollback transaction: %v", err)
+		}
+	})
+
+	rows, err := tx.Query(ctx, `
+			SELECT id
+			FROM jobs
+			WHERE id <> $1
+				AND (
+						status = 'PENDING'
+						OR (
+								status = 'PROCESSING'
+								AND lease_expires_at <= statement_timestamp()
+						)
+				)
+			FOR UPDATE
+	`, job2.ID)
+
+	if err != nil {
+		t.Fatalf("lock eligible jobs: %v", err)
+	}
+
+	for rows.Next() {
+		var lockedID string
+
+		if err := rows.Scan(&lockedID); err != nil {
+			rows.Close()
+			t.Fatalf("scan locked job: %v", err)
+		}
+	}
+
+	rows.Close()
+
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate locked jobs: %v", err)
+	}
+
+	// Worker B: should skip locked job1 and claim job2.
+	claimed, success, err := repo.ClaimNextJob(ctx, "worker-B", 30*time.Second)
+	if err != nil {
+		t.Fatalf("worker B claim next job: %v", err)
+	}
+
+	if !success {
+		t.Fatal("worker B did not claim a job")
+	}
+
+	if claimed.Job.ID != job2.ID {
+		t.Fatalf("worker B claimed job %s, want %s", claimed.Job.ID, job2.ID)
+	}
+
+	if claimed.Owner != "worker-B" {
+		t.Fatalf("job owner = %s, want worker-B", claimed.Owner)
+	}
+
+	// Worker B tries again while Transaction A still holds its lock.
+	_, success, err = repo.ClaimNextJob(ctx, "worker-B", 30*time.Second)
+	if err != nil {
+		t.Fatalf("worker B second claim: %v", err)
+	}
+
+	if success {
+		t.Fatal("worker B claimed another job while all remaining eligible jobs were locked.")
+	}
+
+	// Release Transaction A's row locks.
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback transaction A: %v", err)
+	}
+
+	// After releasing Transaction A's lock, job1 becomes claimable.
+	claimed, success, err = repo.ClaimNextJob(ctx, "worker-B", 30*time.Second)
+	if err != nil {
+		t.Fatalf("worker B claim after lock release: %v", err)
+	}
+
+	if !success {
+		t.Fatal("expected worker B to claim a job after lock release")
+	}
+
+	if claimed.Job.ID != job1.ID {
+		t.Fatalf("worker B claimed job %s, want %s", claimed.Job.ID, job1.ID)
+	}
+
+	if claimed.Owner != "worker-B" {
+		t.Fatalf("job owner = %s, want worker-B", claimed.Owner)
+	}
+
 }
