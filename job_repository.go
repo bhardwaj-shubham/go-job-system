@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -12,9 +13,28 @@ import (
 )
 
 var ErrJobAlreadyExists = errors.New("job already exists")
+var ErrLockContention = errors.New(
+	"job completion lock contention: retry budget exhausted",
+)
+
+type RetryConfig struct {
+	MaxAttempts  int
+	InitialDelay time.Duration
+	MaxDelay     time.Duration
+}
+
+func defaultRetryConfig() RetryConfig {
+	return RetryConfig{
+		MaxAttempts:  5,
+		InitialDelay: 100 * time.Millisecond,
+		MaxDelay:     time.Second,
+	}
+}
 
 type PostgresJobRepository struct {
-	pool *pgxpool.Pool
+	pool        *pgxpool.Pool
+	retryConfig RetryConfig
+	retryWait   func(context.Context, time.Duration) error
 }
 
 type ClaimedJob struct {
@@ -26,9 +46,41 @@ type ClaimedJob struct {
 }
 
 func NewPostgresJobRepository(pool *pgxpool.Pool) *PostgresJobRepository {
-	return &PostgresJobRepository{
-		pool: pool,
+	repo, err := NewPostgresJobRepositoryWithRetry(
+		pool,
+		defaultRetryConfig(),
+	)
+	if err != nil {
+		panic(err)
 	}
+	return repo
+}
+
+func NewPostgresJobRepositoryWithRetry(
+	pool *pgxpool.Pool,
+	retryConfig RetryConfig,
+) (*PostgresJobRepository, error) {
+	if pool == nil {
+		return nil, errors.New("postgres pool cannot be nil")
+	}
+
+	if retryConfig.MaxAttempts <= 0 {
+		return nil, errors.New("max attempts must be greater than zero")
+	}
+
+	if retryConfig.InitialDelay <= 0 {
+		return nil, errors.New("initial delay must be greater than zero")
+	}
+
+	if retryConfig.MaxDelay < retryConfig.InitialDelay {
+		return nil, errors.New("max delay cannot be less than initial delay")
+	}
+
+	return &PostgresJobRepository{
+		pool:        pool,
+		retryConfig: retryConfig,
+		retryWait:   waitForRetry,
+	}, nil
 }
 
 func (r *PostgresJobRepository) CreateJob(ctx context.Context, job Job) error {
@@ -225,7 +277,65 @@ func (r *PostgresJobRepository) CompleteJob(
 		return false, errors.New("fencing token must be positive")
 	}
 
-	query := `
+	for attempt := 1; attempt <= r.retryConfig.MaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+
+		completed, err := r.completeJobAttempt(
+			ctx,
+			jobID,
+			workerID,
+			fencingToken,
+			result,
+		)
+
+		if err == nil {
+			return completed, nil
+		}
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+
+		var pgErr *pgconn.PgError
+
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+			return false, err
+		}
+
+		if attempt == r.retryConfig.MaxAttempts {
+			return false, fmt.Errorf(
+				"%w: job %s after %d attempts",
+				ErrLockContention,
+				jobID,
+				attempt,
+			)
+		}
+
+		delay := r.backoff(attempt)
+
+		if err := r.retryWait(ctx, delay); err != nil {
+			return false, err
+		}
+	}
+	return false, ErrLockContention
+}
+
+func (r *PostgresJobRepository) completeJobAttempt(
+	ctx context.Context,
+	jobID string,
+	workerID string,
+	fencingToken int64,
+	result string,
+) (bool, error) {
+	query1 := `
+			SELECT id
+			FROM jobs
+			WHERE id = $1
+			FOR UPDATE NOWAIT
+	`
+	query2 := `
 			UPDATE jobs
 			SET
 					status = 'COMPLETED',
@@ -235,30 +345,93 @@ func (r *PostgresJobRepository) CompleteJob(
 				AND status = 'PROCESSING'
 				AND owner = $2
 				AND fencing_token = $3
-				AND lease_expires_at > statement_timestamp()
+				AND lease_expires_at > clock_timestamp()
 			RETURNING id
 	`
 
-	var id string
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin completion transaction: %w", err)
+	}
 
-	err := r.pool.QueryRow(
+	defer func() {
+		_ = tx.Rollback(context.Background())
+	}()
+
+	var lockedID string
+
+	// acquiring locks
+	var pgErr *pgconn.PgError
+
+	err = tx.QueryRow(ctx, query1, jobID).Scan(&lockedID)
+
+	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+		return false, fmt.Errorf("locks contention: %w", err)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("acquiring a locks: %w", err)
+	}
+
+	// try to write in database
+	err = tx.QueryRow(
 		ctx,
-		query,
+		query2,
 		jobID,
 		workerID,
 		fencingToken,
 		result,
-	).Scan(&id)
+	).Scan(&lockedID)
 
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 
 	if err != nil {
-		return false, fmt.Errorf("complete job %s by worker %s: %w", jobID, workerID, err)
+		return false, fmt.Errorf("completeJob: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit job application: %w", err)
 	}
 
 	return true, nil
+}
+
+func (r *PostgresJobRepository) maxBackoff(attempt int) time.Duration {
+	delay := r.retryConfig.InitialDelay
+
+	for i := 1; i < attempt; i++ {
+		if delay >= r.retryConfig.MaxDelay/2 {
+			return r.retryConfig.MaxDelay
+		}
+		delay *= 2
+	}
+
+	if delay > r.retryConfig.MaxDelay {
+		return r.retryConfig.MaxDelay
+	}
+	return delay
+}
+
+func (r *PostgresJobRepository) backoff(attempt int) time.Duration {
+	maxDelay := r.maxBackoff(attempt)
+
+	return time.Duration(rand.Int64N(int64(maxDelay)))
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (r *PostgresJobRepository) RenewLease(

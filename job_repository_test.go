@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestCreateJobPersistsPendingJob(t *testing.T) {
@@ -1352,4 +1353,509 @@ func TestClaimNextJobSkipsLockedRows(t *testing.T) {
 		t.Fatalf("job owner = %s, want worker-B", claimed.Owner)
 	}
 
+}
+
+func createClaimedJobForCompletionTest(
+	t *testing.T,
+	ctx context.Context,
+	repo *PostgresJobRepository,
+	prefix string,
+	lease time.Duration,
+) (Job, int64) {
+	t.Helper()
+
+	job := Job{
+		ID:      fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano()),
+		Payload: "test payload",
+	}
+
+	if err := repo.CreateJob(ctx, job); err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_, err := repo.pool.Exec(
+			context.Background(),
+			"DELETE FROM jobs WHERE id = $1",
+			job.ID,
+		)
+		if err != nil {
+			t.Errorf("cleanup test job: %v", err)
+		}
+	})
+
+	claimed, success, err := repo.ClaimJob(
+		ctx,
+		job.ID,
+		"worker-A",
+		lease,
+	)
+	if err != nil {
+		t.Fatalf("claim job: %v", err)
+	}
+
+	if !success {
+		t.Fatal("failed to claim job")
+	}
+
+	if claimed.Job.ID != job.ID {
+		t.Fatalf(
+			"claimed job = %s, want %s",
+			claimed.Job.ID,
+			job.ID,
+		)
+	}
+
+	if claimed.FencingToken <= 0 {
+		t.Fatalf("invalid fencing token: %d", claimed.FencingToken)
+	}
+
+	return job, claimed.FencingToken
+}
+
+func TestCompleteJobAttemptReturnsLockContention(t *testing.T) {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo := NewPostgresJobRepository(pool)
+
+	job, fencingToken := createClaimedJobForCompletionTest(
+		t,
+		ctx,
+		repo,
+		"complete-nowait",
+		30*time.Second,
+	)
+
+	// Transaction B acquires the row lock.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin transaction B: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := tx.Rollback(context.Background()); err != nil &&
+			!errors.Is(err, pgx.ErrTxClosed) {
+			t.Errorf("rollback transaction B: %v", err)
+		}
+	})
+
+	var lockedID string
+
+	err = tx.QueryRow(ctx, `
+		SELECT id
+		FROM jobs
+		WHERE id = $1
+		FOR UPDATE
+	`, job.ID).Scan(&lockedID)
+
+	if err != nil {
+		t.Fatalf("lock job: %v", err)
+	}
+
+	// Worker A attempts completion using NOWAIT.
+	completed, err := repo.completeJobAttempt(
+		ctx,
+		job.ID,
+		"worker-A",
+		fencingToken,
+		"test result",
+	)
+
+	if completed {
+		t.Fatal("job completed despite another transaction holding its row lock")
+	}
+
+	if err == nil {
+		t.Fatal("expected lock contention error, got nil")
+	}
+
+	var pgErr *pgconn.PgError
+
+	if !errors.As(err, &pgErr) {
+		t.Fatalf("expected PostgreSQL error, got: %v", err)
+	}
+
+	if pgErr.Code != "55P03" {
+		t.Fatalf(
+			"PostgreSQL error code = %s, want 55P03",
+			pgErr.Code,
+		)
+	}
+
+	t.Log("NOWAIT correctly returned lock contention (55P03)")
+}
+
+func TestCompleteJobAttemptRejectsExpiredLeaseAfterLockRelease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo := NewPostgresJobRepository(pool)
+
+	job, fencingToken := createClaimedJobForCompletionTest(
+		t,
+		ctx,
+		repo,
+		"complete-expired-lease",
+		1*time.Second,
+	)
+
+	// Transaction B acquires the row lock.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin transaction B: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := tx.Rollback(context.Background()); err != nil &&
+			!errors.Is(err, pgx.ErrTxClosed) {
+			t.Errorf("rollback transaction B: %v", err)
+		}
+	})
+
+	var lockedID string
+
+	err = tx.QueryRow(ctx, `
+		SELECT id
+		FROM jobs
+		WHERE id = $1
+		FOR UPDATE
+	`, job.ID).Scan(&lockedID)
+
+	if err != nil {
+		t.Fatalf("lock job: %v", err)
+	}
+
+	// Wait until PostgreSQL confirms that the lease has expired.
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		var expired bool
+
+		err := pool.QueryRow(ctx, `
+			SELECT lease_expires_at <= clock_timestamp()
+			FROM jobs
+			WHERE id = $1
+		`, job.ID).Scan(&expired)
+
+		if err != nil {
+			t.Fatalf("check lease expiration: %v", err)
+		}
+
+		if expired {
+			t.Log("Job lease has expired")
+			break
+		}
+
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("waiting for lease expiration: %v", ctx.Err())
+		}
+	}
+
+	// Release Transaction B's lock.
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("release transaction B: %v", err)
+	}
+
+	t.Log("Transaction B released its lock")
+
+	// Worker A now acquires the lock, but its lease is expired.
+	completed, err := repo.completeJobAttempt(
+		ctx,
+		job.ID,
+		"worker-A",
+		fencingToken,
+		"test result",
+	)
+
+	if err != nil {
+		t.Fatalf("completeJobAttempt returned unexpected error: %v", err)
+	}
+
+	if completed {
+		t.Fatal("stale worker completed job after lease expiration")
+	}
+
+	// Verify that the job was not modified.
+	var status string
+
+	err = pool.QueryRow(ctx, `
+		SELECT status
+		FROM jobs
+		WHERE id = $1
+	`, job.ID).Scan(&status)
+
+	if err != nil {
+		t.Fatalf("read job status: %v", err)
+	}
+
+	if status != "PROCESSING" {
+		t.Fatalf("job status = %s, want PROCESSING", status)
+	}
+
+	t.Log("Expired lease correctly prevented completion")
+}
+
+func TestWaitForRetryCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+
+	err := waitForRetry(ctx, 5*time.Second)
+
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	if elapsed >= time.Second {
+		t.Fatalf("waitForRetry took too long: %v", elapsed)
+	}
+}
+
+func TestCompleteJobRetriesAfterLockContention(t *testing.T) {
+	retryConfig := RetryConfig{
+		MaxAttempts:  5,
+		InitialDelay: 100 * time.Millisecond,
+		MaxDelay:     200 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo, err := NewPostgresJobRepositoryWithRetry(pool, retryConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	job, fencingToken := createClaimedJobForCompletionTest(
+		t,
+		ctx,
+		repo,
+		"complete-retry-success",
+		30*time.Second,
+	)
+
+	// Transaction starts
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer tx.Rollback(context.Background())
+
+	var lockedID string
+
+	// holds locks by other transaction
+	err = tx.QueryRow(
+		ctx,
+		`SELECT id FROM jobs WHERE id = $1 FOR UPDATE`,
+		job.ID,
+	).Scan(&lockedID)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo.retryWait = func(
+		ctx context.Context,
+		d time.Duration,
+	) error {
+		if err := tx.Rollback(ctx); err != nil {
+			return fmt.Errorf("release competing transaction: %w", err)
+		}
+
+		return nil
+	}
+
+	// try to successfully completion after retry
+	completed, err := repo.CompleteJob(
+		ctx,
+		job.ID,
+		"worker-A",
+		fencingToken,
+		"job result",
+	)
+
+	if err != nil {
+		t.Fatalf("complete job after retry: %v", err)
+	}
+
+	if !completed {
+		t.Fatal("expected job completion to succeed after retry")
+	}
+
+	// check database state
+	var status JobStatus
+	var result string
+
+	err = pool.QueryRow(
+		ctx,
+		`SELECT status, result FROM jobs WHERE id = $1`,
+		job.ID,
+	).Scan(&status, &result)
+
+	if err != nil {
+		t.Fatalf("query completed job: %v", err)
+	}
+
+	if status != JobCompleted {
+		t.Fatalf("expected COMPLETED status, got %s", status)
+	}
+
+	if result != "job result" {
+		t.Fatalf("expected result %s, got %s", "job result", result)
+	}
+}
+
+func TestCompleteJobReturnsLockContentionAfterMaxAttempts(t *testing.T) {
+	retryConfig := RetryConfig{
+		MaxAttempts:  5,
+		InitialDelay: 100 * time.Millisecond,
+		MaxDelay:     200 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo, err := NewPostgresJobRepositoryWithRetry(pool, retryConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	job, fencingToken := createClaimedJobForCompletionTest(
+		t,
+		ctx,
+		repo,
+		"retry-locks-contention",
+		30*time.Second,
+	)
+
+	// Transaction starts
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer tx.Rollback(context.Background())
+
+	var lockedID string
+
+	// holds locks by other transaction
+	err = tx.QueryRow(
+		ctx,
+		`SELECT id FROM jobs WHERE id = $1 FOR UPDATE`,
+		job.ID,
+	).Scan(&lockedID)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	retryCount := 0
+
+	repo.retryWait = func(
+		ctx context.Context,
+		d time.Duration,
+	) error {
+		retryCount++
+		return nil
+	}
+
+	// try to successfully completion after retry
+	completed, err := repo.CompleteJob(
+		ctx,
+		job.ID,
+		"worker-A",
+		fencingToken,
+		"job result",
+	)
+
+	if !errors.Is(err, ErrLockContention) {
+		t.Fatalf("expected ErrLockContention, got %v", err)
+	}
+
+	if completed {
+		t.Fatal("expected job completion to failed after retry")
+	}
+
+	expectedRetries := retryConfig.MaxAttempts - 1
+	if retryCount != expectedRetries {
+		t.Fatalf("expected %d retries, got %d", expectedRetries, retryCount)
+	}
+
+	// check database state
+	var status JobStatus
+	var result string
+
+	err = pool.QueryRow(
+		ctx,
+		`SELECT status, COALESCE(result, '') FROM jobs WHERE id = $1`,
+		job.ID,
+	).Scan(&status, &result)
+
+	if err != nil {
+		t.Fatalf("query pending job: %v", err)
+	}
+
+	if status != JobProcessing {
+		t.Fatalf("expected PROCESSING status, got %s", status)
+	}
+
+	if result != "" {
+		t.Fatalf("expected empty result, got %s", result)
+	}
 }
