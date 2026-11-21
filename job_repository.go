@@ -16,6 +16,16 @@ var ErrJobAlreadyExists = errors.New("job already exists")
 var ErrLockContention = errors.New(
 	"job completion lock contention: retry budget exhausted",
 )
+var ErrAmbiguousCommit = errors.New("job completion commit outcome unknown")
+
+type completionReconciliation int
+
+const (
+	completionUnknown completionReconciliation = iota
+	completionAlreadyCommitted
+	completionCanRetry
+	completionRejected
+)
 
 type RetryConfig struct {
 	MaxAttempts  int
@@ -35,6 +45,7 @@ type PostgresJobRepository struct {
 	pool        *pgxpool.Pool
 	retryConfig RetryConfig
 	retryWait   func(context.Context, time.Duration) error
+	beginTx     func(context.Context) (pgx.Tx, error)
 }
 
 type ClaimedJob struct {
@@ -80,6 +91,7 @@ func NewPostgresJobRepositoryWithRetry(
 		pool:        pool,
 		retryConfig: retryConfig,
 		retryWait:   waitForRetry,
+		beginTx:     pool.Begin,
 	}, nil
 }
 
@@ -277,7 +289,10 @@ func (r *PostgresJobRepository) CompleteJob(
 		return false, errors.New("fencing token must be positive")
 	}
 
-	for attempt := 1; attempt <= r.retryConfig.MaxAttempts; attempt++ {
+	maxAttempts := r.retryConfig.MaxAttempts
+	reconciliationRetryUsed := false
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -294,6 +309,50 @@ func (r *PostgresJobRepository) CompleteJob(
 			return completed, nil
 		}
 
+		if errors.Is(err, ErrAmbiguousCommit) {
+			if reconciliationRetryUsed {
+				return false, err
+			}
+
+			state, reconcileErr := r.reconcileCompletion(
+				ctx,
+				jobID,
+				workerID,
+				fencingToken,
+			)
+
+			if reconcileErr != nil {
+				return false, reconcileErr
+			}
+
+			switch state {
+			case completionAlreadyCommitted:
+				return true, nil
+
+			case completionCanRetry:
+				reconciliationRetryUsed = true
+
+				// Preserve the existing retry budget. If it is exhausted,
+				// allow exactly one additional attempt for reconciliation.
+				if attempt == maxAttempts {
+					maxAttempts++
+				}
+				continue
+
+			case completionRejected:
+				return false, fmt.Errorf(
+					"job %s completion rejected after ambiguous commit",
+					jobID,
+				)
+
+			default:
+				return false, fmt.Errorf(
+					"job %s completion outcome remains unknown",
+					jobID,
+				)
+			}
+		}
+
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return false, ctxErr
 		}
@@ -304,7 +363,7 @@ func (r *PostgresJobRepository) CompleteJob(
 			return false, err
 		}
 
-		if attempt == r.retryConfig.MaxAttempts {
+		if attempt == maxAttempts {
 			return false, fmt.Errorf(
 				"%w: job %s after %d attempts",
 				ErrLockContention,
@@ -349,7 +408,7 @@ func (r *PostgresJobRepository) completeJobAttempt(
 			RETURNING id
 	`
 
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.beginTx(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin completion transaction: %w", err)
 	}
@@ -394,7 +453,11 @@ func (r *PostgresJobRepository) completeJobAttempt(
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("commit job application: %w", err)
+		return false, fmt.Errorf(
+			"%w: %w",
+			ErrAmbiguousCommit,
+			err,
+		)
 	}
 
 	return true, nil
@@ -420,6 +483,83 @@ func (r *PostgresJobRepository) backoff(attempt int) time.Duration {
 	maxDelay := r.maxBackoff(attempt)
 
 	return time.Duration(rand.Int64N(int64(maxDelay)))
+}
+
+func (r *PostgresJobRepository) reconcileCompletion(
+	ctx context.Context,
+	jobID string,
+	workerID string,
+	fencingToken int64,
+) (completionReconciliation, error) {
+	if jobID == "" {
+		return completionRejected, errors.New("job ID cannot be empty")
+	}
+
+	if workerID == "" {
+		return completionRejected, errors.New("worker ID cannot be empty")
+	}
+
+	if fencingToken <= 0 {
+		return completionRejected, errors.New("fencing token must be positive")
+	}
+
+	query := `
+			SELECT
+					status,
+					owner,
+					fencing_token,
+					COALESCE(
+						lease_expires_at > clock_timestamp(),
+						FALSE
+					) AS lease_valid
+			FROM jobs
+			WHERE id = $1
+	`
+
+	var status, owner string
+	var storedFencingToken int64
+	var isLeaseValid bool
+
+	err := r.pool.QueryRow(
+		ctx,
+		query,
+		jobID,
+	).Scan(
+		&status,
+		&owner,
+		&storedFencingToken,
+		&isLeaseValid,
+	)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return completionRejected, nil
+	}
+
+	if err != nil {
+		return completionUnknown, fmt.Errorf(
+			"reconcile job completion: %w",
+			err,
+		)
+	}
+
+	if owner != workerID || storedFencingToken != fencingToken {
+		return completionRejected, nil
+	}
+
+	switch status {
+	case string(JobCompleted):
+		return completionAlreadyCommitted, nil
+
+	case string(JobProcessing):
+		if isLeaseValid {
+			return completionCanRetry, nil
+		}
+
+		return completionRejected, nil
+
+	default:
+		return completionRejected, nil
+	}
 }
 
 func waitForRetry(ctx context.Context, delay time.Duration) error {

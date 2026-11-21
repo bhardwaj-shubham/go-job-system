@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestCreateJobPersistsPendingJob(t *testing.T) {
@@ -30,7 +32,7 @@ func TestCreateJobPersistsPendingJob(t *testing.T) {
 
 	job := Job{
 		ID:      fmt.Sprintf("integration-test-%d", time.Now().UnixNano()),
-		Payload: "test-playload",
+		Payload: "test-payload",
 	}
 
 	t.Cleanup(func() {
@@ -155,7 +157,7 @@ func TestCreateJobRejectsDuplicateID(t *testing.T) {
 	if storedPayload != job.Payload {
 		t.Errorf(
 			"original payload changed: expected %q, got %q",
-			job.ID,
+			job.Payload,
 			storedPayload,
 		)
 	}
@@ -216,7 +218,7 @@ func TestClaimJobAllowsOnlyOneActiveOwner(t *testing.T) {
 	}
 
 	if claimed.Status != JobProcessing {
-		t.Errorf("expected status PROCESSSING, got %s", claimed.Status)
+		t.Errorf("expected status PROCESSING, got %s", claimed.Status)
 	}
 
 	if claimed.FencingToken != 1 {
@@ -476,7 +478,7 @@ func TestClaimJobTransfersOwnershipStaleWrite(t *testing.T) {
 		t.Fatal("worker B should successfully complete the job")
 	}
 
-	// verify presisted state and result
+	// Verify persisted state and result
 	var status, owner, storedResult string
 	var token int64
 
@@ -938,7 +940,7 @@ func TestRenewLeaseRejectsExpiredLease(t *testing.T) {
 	}
 }
 
-func TestClaimNextJobWorkersRunsIndependently(t *testing.T) {
+func TestClaimNextJobAssignsDistinctJobsToSequentialWorkers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -1493,8 +1495,6 @@ func TestCompleteJobAttemptReturnsLockContention(t *testing.T) {
 			pgErr.Code,
 		)
 	}
-
-	t.Log("NOWAIT correctly returned lock contention (55P03)")
 }
 
 func TestCompleteJobAttemptRejectsExpiredLeaseAfterLockRelease(t *testing.T) {
@@ -1566,7 +1566,6 @@ func TestCompleteJobAttemptRejectsExpiredLeaseAfterLockRelease(t *testing.T) {
 		}
 
 		if expired {
-			t.Log("Job lease has expired")
 			break
 		}
 
@@ -1581,8 +1580,6 @@ func TestCompleteJobAttemptRejectsExpiredLeaseAfterLockRelease(t *testing.T) {
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatalf("release transaction B: %v", err)
 	}
-
-	t.Log("Transaction B released its lock")
 
 	// Worker A now acquires the lock, but its lease is expired.
 	completed, err := repo.completeJobAttempt(
@@ -1617,8 +1614,6 @@ func TestCompleteJobAttemptRejectsExpiredLeaseAfterLockRelease(t *testing.T) {
 	if status != "PROCESSING" {
 		t.Fatalf("job status = %s, want PROCESSING", status)
 	}
-
-	t.Log("Expired lease correctly prevented completion")
 }
 
 func TestWaitForRetryCancellation(t *testing.T) {
@@ -1857,5 +1852,463 @@ func TestCompleteJobReturnsLockContentionAfterMaxAttempts(t *testing.T) {
 
 	if result != "" {
 		t.Fatalf("expected empty result, got %s", result)
+	}
+}
+
+// Ambiguous Commit
+type ambiguousCommitTx struct {
+	pgx.Tx
+}
+
+func (tx *ambiguousCommitTx) Commit(ctx context.Context) error {
+	if err := tx.Tx.Commit(ctx); err != nil {
+		return err
+	}
+	return errors.New("simulated lost commit acknowledgement")
+}
+
+func TestCompleteJobReconcilesCommittedAmbiguousOutcome(t *testing.T) {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo := NewPostgresJobRepository(pool)
+
+	job, fencingToken := createClaimedJobForCompletionTest(
+		t,
+		ctx,
+		repo,
+		"ambiguous-committed",
+		30*time.Second,
+	)
+
+	repo.beginTx = func(ctx context.Context) (pgx.Tx, error) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		return &ambiguousCommitTx{Tx: tx}, nil
+	}
+
+	completed, err := repo.CompleteJob(
+		ctx,
+		job.ID,
+		"worker-A",
+		fencingToken,
+		"test result",
+	)
+
+	if err != nil {
+		t.Fatalf("CompleteJob returned error: %v", err)
+	}
+
+	if !completed {
+		t.Fatal("CompleteJob returned false, want true")
+	}
+
+	var status, owner, result string
+	var storedFencingToken int64
+
+	err = pool.QueryRow(ctx, `
+			SELECT status, owner, fencing_token, result
+			FROM jobs
+			WHERE id = $1
+	`, job.ID).Scan(
+		&status,
+		&owner,
+		&storedFencingToken,
+		&result,
+	)
+
+	if err != nil {
+		t.Fatalf("read completed job: %v", err)
+	}
+
+	if status != string(JobCompleted) {
+		t.Fatalf("expected status = %s, got %s", JobCompleted, status)
+	}
+
+	if owner != "worker-A" {
+		t.Fatalf("expected owner = worker-A, got %s", owner)
+	}
+
+	if storedFencingToken != fencingToken {
+		t.Fatalf(
+			"expected token = %d, got %d",
+			fencingToken,
+			storedFencingToken,
+		)
+	}
+
+	if result != "test result" {
+		t.Fatalf("expected result = %q, got %q", "test result", result)
+	}
+}
+
+// simulate uncommitted ambiguous outcome
+type uncommittedAmbiguousCommitTx struct {
+	pgx.Tx
+}
+
+func (tx *uncommittedAmbiguousCommitTx) Commit(
+	ctx context.Context,
+) error {
+	if err := tx.Tx.Rollback(ctx); err != nil {
+		return err
+	}
+
+	return errors.New("simulated lost commit acknowledgement")
+}
+
+func TestCompleteJobRetriesAfterUncommittedAmbiguousOutcome(t *testing.T) {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo := NewPostgresJobRepository(pool)
+
+	job, fencingToken := createClaimedJobForCompletionTest(
+		t,
+		ctx,
+		repo,
+		"ambiguous-uncommitted",
+		30*time.Second,
+	)
+
+	var beginCalls atomic.Int32
+
+	repo.beginTx = func(ctx context.Context) (pgx.Tx, error) {
+		call := beginCalls.Add(1)
+
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		if call == 1 {
+			return &uncommittedAmbiguousCommitTx{Tx: tx}, nil
+		}
+
+		return tx, nil
+	}
+
+	completed, err := repo.CompleteJob(
+		ctx,
+		job.ID,
+		"worker-A",
+		fencingToken,
+		"test result",
+	)
+
+	if err != nil {
+		t.Fatalf("CompleteJob returned error: %v", err)
+	}
+
+	if !completed {
+		t.Fatal("CompleteJob returned false, want true")
+	}
+
+	if got := beginCalls.Load(); got != 2 {
+		t.Fatalf("transaction begin calls = %d, want 2", got)
+	}
+
+	var status, result string
+
+	err = pool.QueryRow(ctx, `
+			SELECT status, result
+			FROM jobs
+			WHERE id = $1
+	`, job.ID).Scan(&status, &result)
+
+	if err != nil {
+		t.Fatalf("read completed job: %v", err)
+	}
+
+	if status != string(JobCompleted) {
+		t.Fatalf("expected status = %s, got %s", JobCompleted, status)
+	}
+
+	if result != "test result" {
+		t.Fatalf("expected result = %q, got %q", "test result", result)
+	}
+}
+
+// change ownership custom commit wrapper
+type ownershipChangingAmbiguousCommitTx struct {
+	pgx.Tx
+	pool  *pgxpool.Pool
+	jobID string
+}
+
+func (tx *ownershipChangingAmbiguousCommitTx) Commit(
+	ctx context.Context,
+) error {
+	if err := tx.Tx.Rollback(ctx); err != nil {
+		return err
+	}
+
+	_, err := tx.pool.Exec(
+		ctx,
+		`
+				UPDATE jobs
+				SET
+						owner = $2,
+						fencing_token = fencing_token + 1,
+						lease_expires_at = clock_timestamp() + interval '30 seconds'
+				WHERE id = $1
+		`,
+		tx.jobID,
+		"worker-B",
+	)
+
+	if err != nil {
+		return err
+	}
+
+	return errors.New("simulated lost commit acknowledgement")
+}
+
+func TestCompleteJobRejectsOwnershipChangedAfterAmbiguousCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo := NewPostgresJobRepository(pool)
+
+	job, fencingToken := createClaimedJobForCompletionTest(
+		t,
+		ctx,
+		repo,
+		"ambiguous-ownership-change",
+		30*time.Second,
+	)
+
+	var beginCalls atomic.Int32
+
+	repo.beginTx = func(ctx context.Context) (pgx.Tx, error) {
+		beginCalls.Add(1)
+
+		tx, err := repo.pool.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		return &ownershipChangingAmbiguousCommitTx{
+			Tx:    tx,
+			pool:  repo.pool,
+			jobID: job.ID,
+		}, nil
+	}
+
+	completed, err := repo.CompleteJob(
+		ctx,
+		job.ID,
+		"worker-A",
+		fencingToken,
+		"test result",
+	)
+
+	if err == nil {
+		t.Fatal("expected completion to be rejected")
+	}
+
+	if completed {
+		t.Fatal("expected completed to be false")
+	}
+
+	if got := beginCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 transaction attempt, got %d", got)
+	}
+
+	var (
+		status      JobStatus
+		owner       string
+		actualToken int64
+		result      *string
+	)
+
+	err = repo.pool.QueryRow(ctx, `
+			SELECT status, owner, fencing_token, result
+			FROM jobs
+			WHERE id = $1
+	`, job.ID).Scan(&status, &owner, &actualToken, &result)
+
+	if err != nil {
+		t.Fatalf("query job after rejected completion: %v", err)
+	}
+
+	if status != JobProcessing {
+		t.Fatalf("expected status PROCESSING, got %s", status)
+	}
+
+	if owner != "worker-B" {
+		t.Fatalf("expected owner worker-B, got %s", owner)
+	}
+
+	if actualToken != fencingToken+1 {
+		t.Fatalf(
+			"expected fencing token %d, got %d",
+			fencingToken+1,
+			actualToken,
+		)
+	}
+
+	if result != nil {
+		t.Fatalf("expected result to remain nil, got %q", *result)
+	}
+}
+
+// Cancelled context during ambiguous commit reconciliation.
+type cancelledContextAmbiguousCommitTx struct {
+	pgx.Tx
+	cancel context.CancelFunc
+}
+
+func (tx *cancelledContextAmbiguousCommitTx) Commit(
+	ctx context.Context,
+) error {
+	if err := tx.Tx.Rollback(ctx); err != nil {
+		return err
+	}
+
+	tx.cancel()
+
+	return errors.New("simulated lost commit acknowledgement")
+}
+
+func TestCompleteJobReturnsErrorWhenReconciliationReadFails(t *testing.T) {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer cancel()
+
+	pool, err := openDB(ctx)
+	if err != nil {
+		t.Fatalf("connect to database: %v", err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+	})
+
+	repo := NewPostgresJobRepository(pool)
+
+	job, fencingToken := createClaimedJobForCompletionTest(
+		t,
+		ctx,
+		repo,
+		"ambiguous-reconciliation-failure",
+		30*time.Second,
+	)
+
+	var beginCalls atomic.Int32
+
+	repo.beginTx = func(ctx context.Context) (pgx.Tx, error) {
+		beginCalls.Add(1)
+
+		tx, err := repo.pool.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		return &cancelledContextAmbiguousCommitTx{
+			Tx:     tx,
+			cancel: cancel,
+		}, nil
+	}
+
+	completed, err := repo.CompleteJob(
+		ctx,
+		job.ID,
+		"worker-A",
+		fencingToken,
+		"test result",
+	)
+
+	if err == nil {
+		t.Fatal("expected reconciliation to fail")
+	}
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	if completed {
+		t.Fatal("expected completed to be false")
+	}
+
+	if got := beginCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 transaction attempt, got %d", got)
+	}
+
+	// The original context was cancelled, so use a new context for verification.
+	verifyCtx, verifyCancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer verifyCancel()
+
+	var (
+		status      JobStatus
+		owner       string
+		actualToken int64
+		result      *string
+	)
+
+	err = repo.pool.QueryRow(verifyCtx, `
+			SELECT status, owner, fencing_token, result
+			FROM jobs
+			WHERE id = $1
+	`, job.ID).Scan(&status, &owner, &actualToken, &result)
+
+	if err != nil {
+		t.Fatalf("query job after failed reconciliation: %v", err)
+	}
+
+	if status != JobProcessing {
+		t.Fatalf("expected status PROCESSING, got %s", status)
+	}
+
+	if owner != "worker-A" {
+		t.Fatalf("expected owner worker-A, got %s", owner)
+	}
+
+	if actualToken != fencingToken {
+		t.Fatalf("expected fencing token %d, got %d", fencingToken, actualToken)
+	}
+
+	if result != nil {
+		t.Fatalf("expected result to remain nil, got %q", *result)
 	}
 }
