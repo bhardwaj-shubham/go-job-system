@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -103,6 +104,86 @@ submitJobLoop:
 	fmt.Println("Main: all workers finished")
 }
 
+func runPostgresWorkerDemo(
+	repo *PostgresJobRepository,
+	demoID int64,
+) error {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		10*time.Second,
+	)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	workerErrors := make(chan error, 3)
+
+	for i := 1; i <= 3; i++ {
+		worker := &Worker{
+			ID:            fmt.Sprintf("worker-%d", i),
+			Repo:          repo,
+			LeaseDuration: 5 * time.Second,
+			PollInterval:  100 * time.Millisecond,
+		}
+
+		wg.Go(func() {
+			if err := worker.Run(ctx); err != nil &&
+				!errors.Is(err, context.Canceled) &&
+				!errors.Is(err, context.DeadlineExceeded) {
+				workerErrors <- err
+			}
+		})
+	}
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	pattern := fmt.Sprintf("demo-%d-%%", demoID)
+
+	for {
+		var completed int
+
+		err := repo.pool.QueryRow(
+			ctx,
+			`SELECT COUNT(*)
+			 FROM jobs
+			 WHERE id LIKE $1
+			 AND status = 'COMPLETED'`,
+			pattern,
+		).Scan(&completed)
+
+		if err != nil {
+			cancel()
+			wg.Wait()
+			return fmt.Errorf("check demo job completion: %w", err)
+		}
+
+		if completed == 6 {
+			fmt.Println("All demo jobs completed")
+			break
+		}
+
+		select {
+		case err := <-workerErrors:
+			cancel()
+			wg.Wait()
+			return err
+		case <-ticker.C:
+		case <-ctx.Done():
+			cancel()
+			wg.Wait()
+			return fmt.Errorf(
+				"timed out waiting for jobs: %d/6 completed",
+				completed,
+			)
+		}
+	}
+
+	cancel()
+	wg.Wait()
+
+	return nil
+}
+
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -129,4 +210,25 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Printf("Connected database: %s\n", databaseName)
+
+	repo := NewPostgresJobRepository(pool)
+
+	demoID := time.Now().UnixNano()
+
+	for i := 1; i <= 6; i++ {
+		job := Job{
+			ID:      fmt.Sprintf("demo-%d-%d", demoID, i),
+			Payload: fmt.Sprintf("task-%d", i),
+		}
+
+		if err := repo.CreateJob(ctx, job); err != nil {
+			log.Fatalf("create job %s: %v", job.ID, err)
+		}
+
+		fmt.Printf("Created job %s\n", job.ID)
+	}
+
+	if err := runPostgresWorkerDemo(repo, demoID); err != nil {
+		log.Fatal(err)
+	}
 }
