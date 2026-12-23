@@ -1,33 +1,11 @@
-package main
+package queue
 
 import (
-	"context"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
 )
-
-func TestProcessJob(t *testing.T) {
-	job := Job{
-		ID:      "job-1",
-		Payload: "process application",
-	}
-
-	got, err := processJob(context.Background(), job)
-	if err != nil {
-		t.Errorf("processJob error: %v", err)
-	}
-
-	if got.JobID != job.ID {
-		t.Fatalf("JobID = %q, want %q", got.JobID, job.ID)
-	}
-
-	want := "processed: " + job.Payload
-	if got.Output != want {
-		t.Fatalf("Output = %q, want %q", got.Output, want)
-	}
-}
 
 func TestConcurrentClaimOnlyOneWorkerWins(t *testing.T) {
 	store := NewJobStore(Job{

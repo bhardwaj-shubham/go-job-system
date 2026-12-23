@@ -1,4 +1,4 @@
-package main
+package queue
 
 import (
 	"context"
@@ -15,24 +15,38 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func TestCreateJobPersistsPendingJob(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+func setupTestRepo(t *testing.T, ctx context.Context) (*pgxpool.Pool, *PostgresJobRepository) {
+	t.Helper()
 
-	pool, err := openDB(ctx)
+	pool, err := OpenDB(ctx)
 	if err != nil {
 		t.Fatalf("connect to database: %v", err)
 	}
 
-	repo := NewPostgresJobRepository(pool)
-
 	t.Cleanup(func() {
-		defer pool.Close()
+		pool.Close()
 	})
 
+	return pool, NewPostgresJobRepository(pool)
+}
+
+func createTestJob(
+	t *testing.T,
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	repo *PostgresJobRepository,
+	prefix string,
+	payload string,
+) Job {
+	t.Helper()
+
 	job := Job{
-		ID:      fmt.Sprintf("integration-test-%d", time.Now().UnixNano()),
-		Payload: "test-payload",
+		ID:      fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano()),
+		Payload: payload,
+	}
+
+	if err := repo.CreateJob(ctx, job); err != nil {
+		t.Fatalf("create job %s: %v", job.ID, err)
 	}
 
 	t.Cleanup(func() {
@@ -41,16 +55,28 @@ func TestCreateJobPersistsPendingJob(t *testing.T) {
 			"DELETE FROM jobs WHERE id = $1",
 			job.ID,
 		)
-
 		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
+			t.Errorf("cleanup test job %s: %v", job.ID, err)
 		}
 	})
 
-	err = repo.CreateJob(ctx, job)
-	if err != nil {
-		t.Fatalf("create job: %v", err)
-	}
+	return job
+}
+
+func TestCreateJobPersistsPendingJob(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool, repo := setupTestRepo(t, ctx)
+
+	job := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"integration-test",
+		"test-payload",
+	)
 
 	var (
 		id           string
@@ -67,7 +93,7 @@ func TestCreateJobPersistsPendingJob(t *testing.T) {
 		WHERE id = $1
 	`
 
-	err = pool.QueryRow(ctx, query, job.ID).Scan(
+	err := pool.QueryRow(ctx, query, job.ID).Scan(
 		&id,
 		&payload,
 		&status,
@@ -87,7 +113,7 @@ func TestCreateJobPersistsPendingJob(t *testing.T) {
 		t.Errorf("expected payload %q, got %q", job.Payload, payload)
 	}
 
-	if status != "PENDING" {
+	if status != string(JobPending) {
 		t.Errorf("expected status PENDING, got %s", status)
 	}
 
@@ -100,43 +126,23 @@ func TestCreateJobRejectsDuplicateID(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
-
-	job := Job{
-		ID:      fmt.Sprintf("duplicate-test-%d", time.Now().UnixNano()),
-		Payload: "original-payload",
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = $1",
-			job.ID,
-		)
-		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
-		}
-	})
-
-	if err := repo.CreateJob(ctx, job); err != nil {
-		t.Fatalf("first job creation failed: %v", err)
-	}
+	job := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"duplicate-test",
+		"original-payload",
+	)
 
 	duplicateJob := Job{
 		ID:      job.ID,
 		Payload: "different-payload",
 	}
 
-	err = repo.CreateJob(ctx, duplicateJob)
+	err := repo.CreateJob(ctx, duplicateJob)
 
 	if !errors.Is(err, ErrJobAlreadyExists) {
 		t.Fatalf("expected ErrJobAlreadyExists, got %v", err)
@@ -167,36 +173,16 @@ func TestClaimJobAllowsOnlyOneActiveOwner(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
-
-	job := Job{
-		ID:      fmt.Sprintf("claim-test-%d", time.Now().UnixNano()),
-		Payload: "claim test payload",
-	}
-
-	if err := repo.CreateJob(ctx, job); err != nil {
-		t.Fatalf("create a job: %v", err)
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = $1",
-			job.ID,
-		)
-		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
-		}
-	})
+	job := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"claim-test",
+		"claim test payload",
+	)
 
 	// Worker A claims the pending job
 	claimed, ok, err := repo.ClaimJob(
@@ -259,7 +245,7 @@ func TestClaimJobAllowsOnlyOneActiveOwner(t *testing.T) {
 	}
 
 	if status != "PROCESSING" {
-		t.Errorf("expected status PROCESSSING, got %s", status)
+		t.Errorf("expected status PROCESSING, got %s", status)
 	}
 
 	if owner != "worker-A" {
@@ -275,36 +261,16 @@ func TestClaimJobTransfersOwnershipAfterLeaseExpiry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
-
-	job := Job{
-		ID:      fmt.Sprintf("lease-test-%d", time.Now().UnixNano()),
-		Payload: "lease expiry test",
-	}
-
-	if err := repo.CreateJob(ctx, job); err != nil {
-		t.Fatalf("create job: %v", err)
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = $1",
-			job.ID,
-		)
-		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
-		}
-	})
+	job := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"lease-test",
+		"lease expiry test",
+	)
 
 	// Worker A claims the job.
 	workerA, ok, err := repo.ClaimJob(
@@ -365,36 +331,16 @@ func TestClaimJobTransfersOwnershipStaleWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
-
-	job := Job{
-		ID:      fmt.Sprintf("lease-test-%d", time.Now().UnixNano()),
-		Payload: "lease expiry test",
-	}
-
-	if err := repo.CreateJob(ctx, job); err != nil {
-		t.Fatalf("create job: %v", err)
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = $1",
-			job.ID,
-		)
-		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
-		}
-	})
+	job := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"lease-test",
+		"lease expiry test",
+	)
 
 	// Worker A claims the job.
 	workerA, ok, err := repo.ClaimJob(
@@ -511,36 +457,16 @@ func TestCompleteJobRejectsExpiredLease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
-
-	job := Job{
-		ID:      fmt.Sprintf("expired-completion-%d", time.Now().UnixNano()),
-		Payload: "expired lease test",
-	}
-
-	if err := repo.CreateJob(ctx, job); err != nil {
-		t.Fatalf("create job: %v", err)
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = $1",
-			job.ID,
-		)
-		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
-		}
-	})
+	job := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"expired-completion",
+		"expired lease test",
+	)
 
 	// Worker A claims the job.
 	workerA, ok, err := repo.ClaimJob(
@@ -619,36 +545,16 @@ func TestRenewLeaseExtendsActiveLease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
-
-	job := Job{
-		ID:      fmt.Sprintf("renew-lease-%d", time.Now().UnixNano()),
-		Payload: "renew lease test",
-	}
-
-	if err := repo.CreateJob(ctx, job); err != nil {
-		t.Fatalf("create job: %v", err)
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = $1",
-			job.ID,
-		)
-		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
-		}
-	})
+	job := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"renew-lease",
+		"renew lease test",
+	)
 
 	claimed, ok, err := repo.ClaimJob(
 		ctx, job.ID, "worker-A", 2*time.Second,
@@ -700,36 +606,16 @@ func TestRenewLeaseRejectsStaleWorker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
-
-	job := Job{
-		ID:      fmt.Sprintf("lease-test-%d", time.Now().UnixNano()),
-		Payload: "lease expiry test",
-	}
-
-	if err := repo.CreateJob(ctx, job); err != nil {
-		t.Fatalf("create job: %v", err)
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = $1",
-			job.ID,
-		)
-		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
-		}
-	})
+	job := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"lease-test",
+		"lease expiry test",
+	)
 
 	// Worker A claims the job.
 	workerA, ok, err := repo.ClaimJob(
@@ -794,7 +680,7 @@ func TestRenewLeaseRejectsStaleWorker(t *testing.T) {
 		t.Fatal("stale worker A must not renew the lease")
 	}
 
-	// verify presisted state and result
+	// verify persisted state and result
 	var status, owner string
 	var token int64
 	var storedResult sql.NullString
@@ -828,36 +714,16 @@ func TestRenewLeaseRejectsExpiredLease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
-
-	job := Job{
-		ID:      fmt.Sprintf("expired-renewal-%d", time.Now().UnixNano()),
-		Payload: "expired lease test",
-	}
-
-	if err := repo.CreateJob(ctx, job); err != nil {
-		t.Fatalf("create job: %v", err)
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = $1",
-			job.ID,
-		)
-		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
-		}
-	})
+	job := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"expired-renewal",
+		"expired lease test",
+	)
 
 	// Worker A claims the job.
 	workerA, ok, err := repo.ClaimJob(
@@ -940,49 +806,190 @@ func TestRenewLeaseRejectsExpiredLease(t *testing.T) {
 	}
 }
 
+func TestWorkerRenewsLeaseDuringLongRunningJob(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	pool, repo := setupTestRepo(t, ctx)
+
+	job := createTestJob(t, ctx, pool, repo, "worker-renew", "long-running")
+
+	leaseDuration := 600 * time.Millisecond
+
+	claimed, ok, err := repo.ClaimNextJob(ctx, "worker-A", leaseDuration)
+	if err != nil {
+		t.Fatalf("claim job: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected job to be claimed")
+	}
+
+	worker := &Worker{
+		ID:            "worker-A",
+		Repo:          repo,
+		LeaseDuration: leaseDuration,
+	}
+
+	processFn := func(ctx context.Context, claimed ClaimedJob) (string, error) {
+		timer := time.NewTicker(1500 * time.Millisecond)
+		defer timer.Stop()
+
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-timer.C:
+			return "processed", nil
+		}
+	}
+
+	err = worker.runJob(ctx, claimed, processFn)
+	if err != nil {
+		t.Fatalf("run job: %v", err)
+	}
+
+	var status string
+
+	err = pool.QueryRow(
+		ctx,
+		"SELECT status FROM jobs WHERE id = $1",
+		job.ID,
+	).Scan(&status)
+
+	if err != nil {
+		t.Fatalf("read job status: %v", err)
+	}
+
+	if status != string(JobCompleted) {
+		t.Fatalf("status = %s, want %s", status, JobCompleted)
+	}
+}
+
+func TestWorkerStopsProcessingWhenLeaseOwnershipIsLost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool, repo := setupTestRepo(t, ctx)
+
+	job := createTestJob(t, ctx, pool, repo, "worker-lost", "ownership-test")
+
+	leaseDuration := 900 * time.Millisecond
+
+	claimed, ok, err := repo.ClaimNextJob(ctx, "worker-A", leaseDuration)
+	if err != nil {
+		t.Fatalf("claim job: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected job to be claimed")
+	}
+
+	worker := &Worker{
+		ID:            "worker-A",
+		Repo:          repo,
+		LeaseDuration: leaseDuration,
+	}
+
+	processStarted := make(chan struct{})
+
+	processFn := func(ctx context.Context, claimed ClaimedJob) (string, error) {
+		close(processStarted)
+
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+
+	runErr := make(chan error, 1)
+
+	go func() {
+		runErr <- worker.runJob(ctx, claimed, processFn)
+	}()
+
+	select {
+	case <-processStarted:
+	case <-ctx.Done():
+		t.Fatal("processing did not start")
+	}
+
+	// Simulate another worker taking ownership.
+	_, err = pool.Exec(
+		ctx,
+		`
+		UPDATE jobs
+		SET owner = $2,
+				fencing_token = fencing_token + 1
+		WHERE id = $1
+		`,
+		job.ID,
+		"worker-B",
+	)
+	if err != nil {
+		t.Fatalf("transfer ownership: %v", err)
+	}
+
+	select {
+	case err := <-runErr:
+		if err == nil {
+			t.Fatal("expected error after losing ownership")
+		}
+	case <-ctx.Done():
+		t.Fatal("worker did not stop losing ownership")
+	}
+
+	var (
+		status string
+		owner  string
+		token  int64
+	)
+
+	err = pool.QueryRow(
+		ctx,
+		`
+		SELECT status, owner, fencing_token
+		FROM jobs
+		WHERE id = $1
+		`,
+		job.ID,
+	).Scan(&status, &owner, &token)
+
+	if err != nil {
+		t.Fatalf("read job state: %v", err)
+	}
+
+	if status != string(JobProcessing) {
+		t.Errorf("status = %s, want PROCESSING", status)
+	}
+
+	if owner != "worker-B" {
+		t.Errorf("owner = %s, want worker-B", owner)
+	}
+
+	if token != claimed.FencingToken+1 {
+		t.Errorf("fencing token = %d, want %d", token, claimed.FencingToken+1)
+	}
+}
+
 func TestClaimNextJobAssignsDistinctJobsToSequentialWorkers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
+	job1 := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"new-job-1",
+		"new job 1",
+	)
 
-	repo := NewPostgresJobRepository(pool)
-
-	job1 := Job{
-		ID:      fmt.Sprintf("new-job-1-%d", time.Now().UnixNano()),
-		Payload: "new job 1",
-	}
-
-	if err := repo.CreateJob(ctx, job1); err != nil {
-		t.Fatalf("create job-1: %v", err)
-	}
-
-	job2 := Job{
-		ID:      fmt.Sprintf("new-job-2-%d", time.Now().UnixNano()),
-		Payload: "new job 2",
-	}
-
-	if err := repo.CreateJob(ctx, job2); err != nil {
-		t.Fatalf("create job-2: %v", err)
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = ANY($1)",
-			[]string{job1.ID, job2.ID},
-		)
-		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
-		}
-	})
+	job2 := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"new-job-2",
+		"new job 2",
+	)
 
 	// worker-A
 	workerA, success, err := repo.ClaimNextJob(
@@ -1055,42 +1062,25 @@ func TestClaimNextJobWorkersRunsConcurrently(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
+	job1 := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"concurrent-job-1",
+		"job 1",
+	)
 
-	repo := NewPostgresJobRepository(pool)
-
-	job1 := Job{
-		ID:      fmt.Sprintf("concurrent-job-1-%d", time.Now().UnixNano()),
-		Payload: "job 1",
-	}
-	job2 := Job{
-		ID:      fmt.Sprintf("concurrent-job-2-%d", time.Now().UnixNano()),
-		Payload: "job 2",
-	}
-
-	for _, job := range []Job{job1, job2} {
-		if err := repo.CreateJob(ctx, job); err != nil {
-			t.Fatalf("create job %s: %v", job.ID, err)
-		}
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = ANY($1)",
-			[]string{job1.ID, job2.ID},
-		)
-		if err != nil {
-			t.Errorf("cleanup test jobs: %v", err)
-		}
-	})
+	job2 := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"concurrent-job-2",
+		"job 2",
+	)
 
 	type ClaimResult struct {
 		WorkerID string
@@ -1221,42 +1211,25 @@ func TestClaimNextJobSkipsLockedRows(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
-	t.Cleanup(func() {
-		pool.Close()
-	})
+	job1 := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"concurrent-transaction-job-1",
+		"job 1",
+	)
 
-	repo := NewPostgresJobRepository(pool)
-
-	job1 := Job{
-		ID:      fmt.Sprintf("concurrent-transaction-job-1-%d", time.Now().UnixNano()),
-		Payload: "job 1",
-	}
-	job2 := Job{
-		ID:      fmt.Sprintf("concurrent-transaction-job-2-%d", time.Now().UnixNano()),
-		Payload: "job 2",
-	}
-
-	for _, job := range []Job{job1, job2} {
-		if err := repo.CreateJob(ctx, job); err != nil {
-			t.Fatalf("create job %s: %v", job.ID, err)
-		}
-	}
-
-	t.Cleanup(func() {
-		_, err := pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = ANY($1)",
-			[]string{job1.ID, job2.ID},
-		)
-		if err != nil {
-			t.Errorf("cleanup test jobs: %v", err)
-		}
-	})
+	job2 := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		"concurrent-transaction-job-2",
+		"job 2",
+	)
 
 	// Transaction A: deliberately lock eligible jobs except job2.
 	tx, err := pool.Begin(ctx)
@@ -1360,31 +1333,21 @@ func TestClaimNextJobSkipsLockedRows(t *testing.T) {
 func createClaimedJobForCompletionTest(
 	t *testing.T,
 	ctx context.Context,
+	pool *pgxpool.Pool,
 	repo *PostgresJobRepository,
 	prefix string,
 	lease time.Duration,
 ) (Job, int64) {
 	t.Helper()
 
-	job := Job{
-		ID:      fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano()),
-		Payload: "test payload",
-	}
-
-	if err := repo.CreateJob(ctx, job); err != nil {
-		t.Fatalf("create job: %v", err)
-	}
-
-	t.Cleanup(func() {
-		_, err := repo.pool.Exec(
-			context.Background(),
-			"DELETE FROM jobs WHERE id = $1",
-			job.ID,
-		)
-		if err != nil {
-			t.Errorf("cleanup test job: %v", err)
-		}
-	})
+	job := createTestJob(
+		t,
+		ctx,
+		pool,
+		repo,
+		prefix,
+		"test payload",
+	)
 
 	claimed, success, err := repo.ClaimJob(
 		ctx,
@@ -1422,19 +1385,12 @@ func TestCompleteJobAttemptReturnsLockContention(t *testing.T) {
 	)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
+	pool, repo := setupTestRepo(t, ctx)
 
 	job, fencingToken := createClaimedJobForCompletionTest(
 		t,
 		ctx,
+		pool,
 		repo,
 		"complete-nowait",
 		30*time.Second,
@@ -1504,19 +1460,12 @@ func TestCompleteJobAttemptRejectsExpiredLeaseAfterLockRelease(t *testing.T) {
 	)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
+	pool, repo := setupTestRepo(t, ctx)
 
 	job, fencingToken := createClaimedJobForCompletionTest(
 		t,
 		ctx,
+		pool,
 		repo,
 		"complete-expired-lease",
 		1*time.Second,
@@ -1640,11 +1589,11 @@ func TestWaitForRetryCancellation(t *testing.T) {
 }
 
 func TestCompleteJobRetriesAfterLockContention(t *testing.T) {
-	retryConfig := RetryConfig{
-		MaxAttempts:  5,
-		InitialDelay: 100 * time.Millisecond,
-		MaxDelay:     200 * time.Millisecond,
-	}
+	// retryConfig := RetryConfig{
+	// 	MaxAttempts:  5,
+	// 	InitialDelay: 100 * time.Millisecond,
+	// 	MaxDelay:     200 * time.Millisecond,
+	// }
 
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
@@ -1652,22 +1601,12 @@ func TestCompleteJobRetriesAfterLockContention(t *testing.T) {
 	)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo, err := NewPostgresJobRepositoryWithRetry(pool, retryConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
 	job, fencingToken := createClaimedJobForCompletionTest(
 		t,
 		ctx,
+		pool,
 		repo,
 		"complete-retry-success",
 		30*time.Second,
@@ -1758,22 +1697,12 @@ func TestCompleteJobReturnsLockContentionAfterMaxAttempts(t *testing.T) {
 	)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo, err := NewPostgresJobRepositoryWithRetry(pool, retryConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pool, repo := setupTestRepo(t, ctx)
 
 	job, fencingToken := createClaimedJobForCompletionTest(
 		t,
 		ctx,
+		pool,
 		repo,
 		"retry-locks-contention",
 		30*time.Second,
@@ -1824,7 +1753,7 @@ func TestCompleteJobReturnsLockContentionAfterMaxAttempts(t *testing.T) {
 	}
 
 	if completed {
-		t.Fatal("expected job completion to failed after retry")
+		t.Fatal("expected job completion to fail after retry")
 	}
 
 	expectedRetries := retryConfig.MaxAttempts - 1
@@ -1874,19 +1803,12 @@ func TestCompleteJobReconcilesCommittedAmbiguousOutcome(t *testing.T) {
 	)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
+	pool, repo := setupTestRepo(t, ctx)
 
 	job, fencingToken := createClaimedJobForCompletionTest(
 		t,
 		ctx,
+		pool,
 		repo,
 		"ambiguous-committed",
 		30*time.Second,
@@ -1978,19 +1900,12 @@ func TestCompleteJobRetriesAfterUncommittedAmbiguousOutcome(t *testing.T) {
 	)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
+	pool, repo := setupTestRepo(t, ctx)
 
 	job, fencingToken := createClaimedJobForCompletionTest(
 		t,
 		ctx,
+		pool,
 		repo,
 		"ambiguous-uncommitted",
 		30*time.Second,
@@ -2096,19 +2011,12 @@ func TestCompleteJobRejectsOwnershipChangedAfterAmbiguousCommit(t *testing.T) {
 	)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
+	pool, repo := setupTestRepo(t, ctx)
 
 	job, fencingToken := createClaimedJobForCompletionTest(
 		t,
 		ctx,
+		pool,
 		repo,
 		"ambiguous-ownership-change",
 		30*time.Second,
@@ -2214,19 +2122,12 @@ func TestCompleteJobReturnsErrorWhenReconciliationReadFails(t *testing.T) {
 	)
 	defer cancel()
 
-	pool, err := openDB(ctx)
-	if err != nil {
-		t.Fatalf("connect to database: %v", err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-	})
-
-	repo := NewPostgresJobRepository(pool)
+	pool, repo := setupTestRepo(t, ctx)
 
 	job, fencingToken := createClaimedJobForCompletionTest(
 		t,
 		ctx,
+		pool,
 		repo,
 		"ambiguous-reconciliation-failure",
 		30*time.Second,

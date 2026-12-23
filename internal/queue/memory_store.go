@@ -1,16 +1,8 @@
-package main
+package queue
 
 import (
 	"sync"
 	"time"
-)
-
-type JobStatus string
-
-const (
-	JobPending    JobStatus = "PENDING"
-	JobProcessing JobStatus = "PROCESSING"
-	JobCompleted  JobStatus = "COMPLETED"
 )
 
 type StoredJob struct {
@@ -72,11 +64,11 @@ func (s *JobStore) Claim(jobID, workerID string, leaseDuration time.Duration) (S
 	return job, true
 }
 
-func (s *JobStore) Get(jobId string) (StoredJob, bool) {
+func (s *JobStore) Get(jobID string) (StoredJob, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	job, exists := s.jobs[jobId]
+	job, exists := s.jobs[jobID]
 	return job, exists
 }
 
@@ -97,7 +89,8 @@ func (s *JobStore) Complete(jobID, workerID string, token uint64) bool {
 		return false
 	}
 
-	if !s.now().Before(job.LeaseExpiresAt) {
+	now := s.now()
+	if !now.Before(job.LeaseExpiresAt) {
 		return false
 	}
 

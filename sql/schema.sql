@@ -23,5 +23,8 @@ ON jobs (lease_expires_at)
 WHERE status = 'PROCESSING';
 
 CREATE INDEX idx_jobs_pending
-ON jobs (created_at)
+ON jobs (created_at, id)
 WHERE status = 'PENDING';
+
+CREATE INDEX idx_jobs_id_pattern
+ON jobs (id text_pattern_ops);
