@@ -1,338 +1,178 @@
 # Go Distributed Job System
 
-A Go project exploring reliable job coordination and concurrent processing, progressing from an in-memory worker-pool implementation to a PostgreSQL-backed distributed job-processing system.
+A Go project exploring reliable job coordination and concurrent processing, progressing from an in-memory worker pool to a PostgreSQL-backed distributed job-processing system.
 
-The project focuses on durable job state, atomic claiming, lease-based recovery, fencing tokens, transaction safety, and failure handling between concurrent workers.
+The implementation focuses on durable job state, atomic claiming, lease-based ownership, fencing tokens, transactional completion, bounded database retries, and recovery from uncertain completion outcomes.
 
-## Project Status
+> **Scope:** This is a learning and engineering project, not a replacement for production message brokers. It demonstrates selected job-coordination mechanisms; it does not implement a complete production-grade broker or cover every failure scenarios.
 
-The project contains two implementation stages:
+**Contents:** [Features](#features) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Project layout](#project-layout) · [Testing](#testing) · [Benchmarks](#benchmarks) · [Limitations](#limitations) · [Future work](#future-work)
 
-1. **In-memory worker-pool prototype** — an initial implementation exploring Go concurrency, channels, worker coordination, and in-memory job storage.
-2. **PostgreSQL-backed job system** — the current implementation, providing durable job persistence, concurrent job claiming, lease-based recovery, transactional completion, and a runnable worker demonstration.
+## Features
 
-The PostgreSQL-backed implementation includes:
-
-- A job repository for persistent lifecycle management.
-- Concurrent workers that claim and process jobs from PostgreSQL.
-- Lease-based ownership and fencing-token validation.
-- Bounded lock-contention retries.
-- Ambiguous commit reconciliation.
-- Integration tests covering important concurrency and recovery scenarios.
-
-## Architecture and Components
-
-### 1. In-memory implementation
-
-This was the initial stage of the project.
-
-| File | Responsibility |
-|---|---|
-| `job_store.go` | In-memory job storage using synchronization |
-| `main.go` | Initial worker-pool and job-processing implementation |
-| `main_test.go` | Tests for the in-memory implementation |
-
-This implementation helped explore Go concurrency, goroutines, channels, worker coordination, and job processing.
-
-The initial implementation used goroutines and channels to execute jobs concurrently and exercise the in-memory store under concurrent access. This helped validate mutex-based synchronization and understand the behavior of shared in-memory state.
-
-It is retained as an earlier implementation and is separate from the PostgreSQL-backed storage layer.
-
-### 2. PostgreSQL-backed implementation
-
-The current implementation uses PostgreSQL as the durable source of truth for job state.
-
-| File | Responsibility |
-|---|---|
-| `db.go` | PostgreSQL connection and connection-pool initialization |
-| `job_repository.go` | PostgreSQL-backed job lifecycle and concurrency operations |
-| `worker.go` | PostgreSQL-backed worker execution loop |
-| `schema.sql` | Database schema and indexes |
-| `job_repository_test.go` | Repository integration and failure-handling tests |
-| `script/env.sh` | Local environment setup script |
-| `main.go` | Application entry point and runnable worker demonstration |
-
-The worker execution path is:
-
-1. Workers request the next eligible job from PostgreSQL.
-2. PostgreSQL atomically assigns ownership and a lease.
-3. Workers process their claimed jobs.
-4. Workers persist successful completion through the repository.
-5. PostgreSQL remains the authoritative record of job state.
-
-Multiple workers can execute concurrently without relying on an in-memory job queue.
-
-## Job Lifecycle
-
-The repository supports three job states:
-
-- `PENDING` — job is waiting to be claimed.
-- `PROCESSING` — a worker has claimed the job and holds a lease.
-- `COMPLETED` — the job has been successfully completed.
-
-An expired `PROCESSING` job becomes eligible for another worker to claim.
-
-Conceptually:
-
-```text
-                 CreateJob
-                     |
-                     v
-                  PENDING
-                     |
-                     | ClaimJob / ClaimNextJob
-                     v
-                 PROCESSING
-                     |
-             +-------+-------+
-             |               |
-       RenewLease       Lease expires
-             |               |
-             v               v
-         PROCESSING      Reclaimable
-             |               |
-             |               | Another worker claims
-             |               v
-             |           PROCESSING
-             |
-             | CompleteJob
-             v
-          COMPLETED
-```
-
-## PostgreSQL Repository
-
-### Job persistence
-
-`CreateJob` persists new jobs in PostgreSQL with the `PENDING` status.
-
-The repository provides durable storage instead of relying exclusively on process memory.
-
-### Atomic job claiming
-
-The repository supports two claiming operations:
-
-- `ClaimJob` — attempts to claim a specific eligible job.
-- `ClaimNextJob` — selects and claims the next eligible job.
-
-`ClaimNextJob` uses PostgreSQL transactions and `SELECT ... FOR UPDATE SKIP LOCKED` to coordinate concurrent workers.
-
-This allows multiple workers to claim different eligible jobs without waiting on rows already locked by other claim operations.
-
-The claim operation also updates the job's ownership, lease expiration, and fencing token.
-
-### Lease management
-
-A worker holds a lease while processing a job.
-
-`RenewLease` extends the lease when the current worker still owns the job and presents the expected fencing token.
-
-If a worker crashes or stops renewing its lease, the job can become eligible for recovery and reassignment.
-
-### Fencing tokens
-
-Every successful claim increments the job's fencing token.
-
-The token helps distinguish the current owner from previous owners.
-
-When a job is reclaimed, an older worker's token becomes stale. Conditional repository operations prevent that stale worker from updating the job's state using its old token.
-
-Fencing tokens protect PostgreSQL state transitions. They do not automatically protect external side effects performed by workers.
-
-### Transactional completion
-
-`CompleteJob` completes a job using transactional state updates.
-
-Completion validates the job's ownership, fencing token, and lease validity before changing its state to `COMPLETED`.
-
-### Bounded lock-contention retries
-
-The repository handles PostgreSQL lock contention using bounded retries and backoff.
-
-It recognizes lock-unavailable errors (`55P03`) and retries within a limited budget rather than retrying indefinitely.
-
-### Ambiguous commit reconciliation
-
-A transaction commit can return an error even when PostgreSQL has successfully committed the transaction. This creates an uncertain outcome for the caller.
-
-The repository handles this situation by reconciling the persisted job state:
-
-- If the job is already `COMPLETED` with the expected owner and fencing token, completion is treated as successful.
-- If the job is still `PROCESSING` with the expected owner, token, and a valid lease, one fresh completion attempt is allowed.
-- If ownership or the fencing token has changed, or the lease has expired, the stale operation is rejected.
-- If reconciliation itself fails, the repository returns an error rather than guessing the outcome.
-
-This avoids blindly retrying an operation whose original outcome is unknown.
-
-## PostgreSQL-backed Workers
-
-`worker.go` implements a worker that continuously polls PostgreSQL for eligible jobs.
-
-Each worker:
-
-1. Checks its execution context.
-2. Calls `ClaimNextJob`.
-3. Waits for the configured polling interval when no job is available.
-4. Processes a successfully claimed job.
-5. Calls `CompleteJob` using its worker ID and fencing token.
-6. Continues looking for more jobs.
-
-The worker uses a configurable lease duration and polling interval.
-
-If processing is interrupted by context cancellation, the worker exits. An unfinished job remains in `PROCESSING` until its lease expires and it becomes eligible for recovery.
-
-The runnable demonstration in `main.go`:
-
-- Creates six uniquely identified jobs.
-- Starts three concurrent PostgreSQL-backed workers.
-- Simulates job processing with a short delay.
-- Monitors persisted completion state in PostgreSQL.
-- Cancels the workers after all six jobs reach `COMPLETED`.
-- Waits for the worker goroutines to exit.
-
-The demonstration uses a five-second lease and approximately 500 milliseconds of simulated processing per job. It does not periodically renew leases during processing; the short processing duration is intentionally within the configured lease.
-
-The demonstration is intended to exercise the complete job lifecycle, not to represent a production worker deployment.
-
-## Database Schema
-
-The PostgreSQL schema is defined in `schema.sql`.
-
-The `jobs` table stores information including:
-
-- Job ID and payload
-- Current status
-- Worker ownership
-- Fencing token
-- Lease expiration
-- Result
-- Creation and update timestamps
-
-The schema also defines indexes to support pending-job selection and recovery of expired processing jobs.
-
-## Design Guarantees and Limitations
-
-### What the current implementation provides
-
-- Durable job state in PostgreSQL.
-- Atomic claiming of eligible jobs.
-- Concurrent claiming using `SKIP LOCKED`.
-- Multiple concurrent PostgreSQL-backed workers.
-- Lease-based recovery of abandoned jobs.
-- Fencing-token validation against stale workers.
-- Conditional lease renewal and completion.
-- Bounded retries for lock contention.
+- PostgreSQL-backed durable job state.
+- Atomic job claiming with `FOR UPDATE SKIP LOCKED`.
+- Multiple concurrent workers using PostgreSQL as the coordination mechanism.
+- Lease-based ownership and periodic lease renewal.
+- Monotonically increasing fencing tokens to reject stale database state transitions.
+- Transactional job completion.
+- Bounded retries with backoff for PostgreSQL lock contention (`55P03`).
 - Reconciliation of ambiguous completion commits.
 - Context-aware worker shutdown.
+- In-memory store implementation and tests.
+- Load generator and repeatable benchmark runner.
 
-### What it does not guarantee
-
-**Exactly-once execution is not guaranteed.**
-
-A worker may execute a job and crash before successfully recording its completion. After lease expiration, another worker may execute the job again.
-
-The repository protects job state against stale workers, but duplicate external side effects remain possible.
-
-External operations should use idempotency mechanisms where appropriate.
-
-### Current limitations
-
-- The worker demonstration uses simulated processing rather than a real external workload.
-- The demonstration does not include periodic lease renewal during processing.
-- Workers use polling rather than message-broker notifications.
-- Message-broker integration, such as NATS JetStream, is not part of the current implementation.
-- The project does not claim to provide a complete production-ready distributed job-processing platform.
-
-## Technology Stack
-
-- Go
-- PostgreSQL 16
-- pgx / pgxpool
-- Podman for the local PostgreSQL development environment
-
-## Running and Testing
+## Quick start
 
 ### Prerequisites
 
-- Go 1.27.1 or compatible version
-- PostgreSQL 16
-- A PostgreSQL client such as `psql` for applying the schema
-- Zsh (for `script/env.sh`)
+- Go 1.27.1 or a compatible version.
+- PostgreSQL 16.
+- `psql` client.
+- Podman is used by the supplied local benchmark setup; another reachable PostgreSQL instance can be used for development by adjusting the connection settings.
+- Zsh for the supplied `script/env.sh` helper.
 
-### Configure the database
+### Configure PostgreSQL
 
-Create a `.env` file in the project root:
+Start a local PostgreSQL (skip this if you already have one):
 
 ```bash
-DATABASE_URL=postgres://username:password@localhost:5432/jobs
+podman run -d --name job-testdb \
+  -e POSTGRES_USER=tester \
+  -e POSTGRES_PASSWORD=tester \
+  -e POSTGRES_DB=jobs_test \
+  -p 5432:5432 \
+  docker.io/library/postgres:16-alpine
 ```
 
-Adjust the connection string for your local PostgreSQL configuration.
+Create a `.env` file in the repository root:
 
-Load the environment:
+```bash
+DATABASE_URL=postgres://tester:tester@localhost:5432/jobs_test
+```
+
+Load the environment and apply the schema:
 
 ```bash
 source script/env.sh
+psql "$DATABASE_URL" -f sql/schema.sql
 ```
 
-The script checks that `.env` exists and that `DATABASE_URL` is configured.
+The environment helper checks that `.env` exists and that `DATABASE_URL` is configured.
 
-Apply the database schema:
+### Run the worker demonstration
 
 ```bash
-psql "$DATABASE_URL" -f schema.sql
+go run ./cmd/worker
 ```
 
-Ensure PostgreSQL is running and accessible before starting the application.
+The demonstration creates six jobs, starts three PostgreSQL-backed workers, uses a five-second lease and a 100-millisecond polling interval, and simulates processing with a 500-millisecond delay. It waits for all six jobs to reach `COMPLETED` before shutting down the workers. This exercises the lifecycle; it is not a production deployment example.
 
-### Run the application
+## How it works
 
-```bash
-go run .
+PostgreSQL is the authoritative source of job state. The repository currently uses three states:
+
+- `PENDING` — waiting to be claimed.
+- `PROCESSING` — claimed by a worker and associated with an owner, lease, and fencing token.
+- `COMPLETED` — completion has been persisted.
+
+An expired `PROCESSING` job becomes eligible for another worker to claim. The next successful claim increments its fencing token.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: CreateJob
+    PENDING --> PROCESSING: claim
+    PROCESSING --> PROCESSING: RenewLease
+    PROCESSING --> PROCESSING: lease expired, reclaimed (new token)
+    PROCESSING --> COMPLETED: CompleteJob
+    COMPLETED --> [*]
 ```
 
-The application:
+### Claiming and ownership
 
-1. Connects to PostgreSQL.
-2. Displays the connected database.
-3. Creates six demonstration jobs.
-4. Starts three concurrent workers.
-5. Waits until all six jobs are persisted as `COMPLETED`.
-6. Gracefully cancels and waits for the workers.
+The repository exposes two claim operations:
 
-### Run tests
+- `ClaimJob` attempts to claim a specific eligible job.
+- `ClaimNextJob` selects and claims the next eligible job using a single atomic SQL statement with `FOR UPDATE SKIP LOCKED`.
+
+A successful claim records the worker owner, lease expiration, and incremented fencing token. `SKIP LOCKED` allows concurrent workers to claim different eligible rows without waiting on rows already locked by other claim operations.
+
+### Lease renewal and fencing
+
+Workers periodically renew their leases at one-third of the configured lease duration *(1/3 x lease_duration)*. Renewal is conditional on the current owner and fencing token. If renewal fails or ownership is lost, the worker cancels the processing context and does not proceed with normal completion under stale ownership.
+
+The lease makes an abandoned job eligible for reclamation. The fencing token identifies the ownership generation and prevents an older worker from updating guarded PostgreSQL state after a newer claim. Fencing does not automatically protect external side effects performed by a job handler *(For better protection, implement idempotent operations using stable idempotent key)*.
+
+### Completion and retry behavior
+
+`CompleteJob` validates ownership, fencing token, and lease validity before persisting completion transactionally. Lock-unavailable errors (`55P03`) are retried within a bounded budget. The default retry configuration is five attempts, an initial delay of 100 ms, a maximum delay of one second, and jittered backoff.
+
+A commit can return an error even when PostgreSQL committed successfully. Rather than blindly retrying, the repository reconciles the persisted state: an already-completed job with the expected owner and token is treated as success; a still-valid processing claim can be retried; changed ownership, a stale token, or an expired lease causes rejection. If reconciliation itself fails, the repository returns an error rather than guessing.
+
+## Project layout
+
+| Path | Responsibility |
+|---|---|
+| `cmd/worker/` | Runnable PostgreSQL-backed worker demonstration |
+| `cmd/loadgen/` | Concurrent job load generator |
+| `internal/queue/db.go` | PostgreSQL connection-pool initialization |
+| `internal/queue/repository.go` | Repository construction and job creation |
+| `internal/queue/postgres_claim.go` | PostgreSQL job-claiming operations |
+| `internal/queue/postgres_complete.go` | Lease renewal and transactional completion |
+| `internal/queue/worker.go` | Worker execution and lease-renewal lifecycle |
+| `internal/queue/retry.go` | Retry and backoff behavior |
+| `internal/queue/types.go` | Job and repository types |
+| `internal/queue/memory_store.go` | In-memory job store |
+| `sql/schema.sql` | PostgreSQL schema and indexes |
+| `bench_runner.sh` | Repeatable load-test runner |
+| `script/env.sh` | Local environment setup |
+
+The schema defines partial indexes for pending-job selection and expired-processing-job lookup. The primary key supports exact job-ID lookups; a `text_pattern_ops` index supports run-prefix `LIKE` queries used by load-test monitoring, verification, and cleanup. Index trade-offs should be evaluated against representative data with `EXPLAIN (ANALYZE, BUFFERS)` before tuning a deployment. *(Experimentally verified by turning off synchronous commit increase job throughput not processing speed but database commit performance. With trade off accepting latency giveup on durability; job can lost just before the commit)*
+
+## Testing
+
+Run the test suite:
 
 ```bash
 go test ./...
 ```
 
-Run the race detector:
+Run the race detector and static analysis:
 
 ```bash
 go test -race ./...
-```
-
-Run static analysis:
-
-```bash
 go vet ./...
 ```
 
-Check formatting and whitespace errors:
+Check formatting and whitespace:
 
 ```bash
-go fmt ./...
+gofmt -l .  # lists unformatted files without changing them
 git diff --check
 ```
 
-Some repository tests require a reachable PostgreSQL database and the appropriate database configuration.
+Some repository tests require a reachable PostgreSQL database and the appropriate environment configuration.
 
-## Project Direction
+## Benchmarks
 
-The current project milestone focuses on PostgreSQL-backed job persistence, concurrent execution, coordination, and recovery correctness.
+The repository includes a load generator and `bench_runner.sh` for measuring throughput, verifying completed job state, and observing host CPU and PostgreSQL wait events under a bounded workload.
 
-NATS JetStream was considered as a possible future extension for durable message delivery and worker notification while retaining PostgreSQL as the source of truth.
+The measurements are local WSL2/Podman experiments, not production capacity claims. On the December 14, 2026 fresh-table baseline, median throughput ranged from 109.2 jobs/s with one worker to 364.2 jobs/s with 64 workers. A separate December 14 repeat showed 359.7 jobs/s at 32 workers and 328.4 jobs/s at 64 workers. In a December 16 experiment with 50,000 pre-existing completed rows, the medians were 334.4 and 337.3 jobs/s for 32 and 64 workers respectively. These experiments have different starting conditions and should not be combined into one series.
 
-That extension would introduce additional concerns such as message acknowledgements, redelivery, idempotency, and coordination between database transactions and message publishing.
+See [docs/benchmarks.md](docs/benchmarks.md) for the methodology, environment, full results, interpretation, limitations, and instructions for rerunning the benchmark.
 
-It is intentionally outside the scope of this project milestone.
+**Warning:** `bench_runner.sh` truncates the configured database's `jobs` table before every run. Use a dedicated benchmark database and never point it at data you need to preserve.
+
+## Limitations
+
+- **No exactly-once execution guarantee.** A worker can perform work and crash before completion is persisted; after lease expiry, another worker may execute the job again. External side effects need their own idempotency strategy.
+- **No persistent execution-attempt counter or terminal `FAILED` state.** A repeatedly failing job can be reclaimed after its lease expires and picked up indefinitely by successive workers. The bounded repository retries apply to database operations, not job execution.
+- **No poison-pill isolation, dead-letter queue (DLQ), or built-in idempotency-key management.**
+- Workers poll PostgreSQL; message-broker notifications and integrations such as NATS JetStream are not implemented.
+- The runnable worker uses simulated processing rather than a real external workload.
+- Lease expiry makes an abandoned job eligible for reclamation, but this is not a comprehensive stalled-job recovery or operational management system.
+- Fencing protects guarded PostgreSQL state transitions, not arbitrary external effects.
+
+## Future work
+
+Potential extensions include persistent attempt tracking with a terminal failure policy, poison-pill isolation and dead-letter handling, and optional message-broker integration. These are intentionally outside the current implementation scope; they would require explicit design and testing rather than being implied by the existing lease and retry mechanisms.
